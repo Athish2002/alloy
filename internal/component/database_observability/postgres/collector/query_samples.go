@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/grafana/alloy/internal/component/common/loki"
 	"github.com/grafana/alloy/internal/component/database_observability"
+	"github.com/grafana/alloy/internal/component/database_observability/postgres/fingerprint"
 	"github.com/grafana/alloy/internal/runtime/logging"
 )
 
@@ -109,6 +111,8 @@ type QuerySamplesArguments struct {
 	DisableQueryRedaction         bool
 	ExcludeCurrentUser            bool
 	EnablePreClassifiedWaitEvents bool
+	MaxSamplesPerQuery            int
+	MaxSamplesPerCollect          int
 }
 
 type QuerySamples struct {
@@ -122,6 +126,8 @@ type QuerySamples struct {
 	disableQueryRedaction         bool
 	excludeCurrentUser            bool
 	enablePreClassifiedWaitEvents bool
+	maxSamplesPerQuery            int
+	maxSamplesPerCollect          int
 
 	logger  *slog.Logger
 	running *atomic.Bool
@@ -162,6 +168,21 @@ type SampleState struct {
 	// or when it was only observed idle), used to compute the xact_time
 	// and query_time durations on the emitted query_sample entry.
 	EndAt sql.NullTime
+}
+
+type querySample struct {
+	key       SampleKey
+	state     *SampleState
+	queryKey  querySampleQueryKey
+	queryTime time.Duration
+	cpuTime   time.Duration
+}
+
+type querySampleQueryKey struct {
+	database    string
+	queryID     int64
+	fingerprint string
+	sampleKey   SampleKey
 }
 
 func (s *SampleState) updateCpuTime(sample QuerySamplesInfo) {
@@ -240,6 +261,8 @@ func NewQuerySamples(args QuerySamplesArguments) (*QuerySamples, error) {
 		disableQueryRedaction:         args.DisableQueryRedaction,
 		excludeCurrentUser:            args.ExcludeCurrentUser,
 		enablePreClassifiedWaitEvents: args.EnablePreClassifiedWaitEvents,
+		maxSamplesPerQuery:            args.MaxSamplesPerQuery,
+		maxSamplesPerCollect:          args.MaxSamplesPerCollect,
 		logger:                        args.Logger.With("collector", QuerySamplesCollector),
 		running:                       &atomic.Bool{},
 		samples:                       map[SampleKey]*SampleState{},
@@ -357,14 +380,112 @@ func (c *QuerySamples) fetchQuerySample(ctx context.Context) error {
 		return err
 	}
 
-	// finalize samples that are no longer active or have EndAt set (idle finalized or one off idle sample)
-	for key, st := range c.samples {
-		if _, stillActive := activeKeys[key]; stillActive && !st.EndAt.Valid {
+	completed := make([]querySample, 0)
+	for key, state := range c.samples {
+		if _, stillActive := activeKeys[key]; stillActive && !state.EndAt.Valid {
 			continue
 		}
-		c.emitAndDeleteSample(key)
+
+		delete(c.samples, key)
+		completed = append(completed, c.newQuerySample(key, state))
 	}
+	c.emitSamplesWithLimits(completed)
 	return nil
+}
+
+func (c *QuerySamples) newQuerySample(key SampleKey, state *SampleState) querySample {
+	candidate := querySample{key: key, state: state}
+	if c.maxSamplesPerQuery == 0 && c.maxSamplesPerCollect == 0 {
+		return candidate
+	}
+
+	candidate.queryTime = querySampleDuration(state)
+	if state.LastCpuTime != "" {
+		candidate.cpuTime, _ = time.ParseDuration(state.LastCpuTime)
+	}
+
+	if c.maxSamplesPerQuery > 0 {
+		queryID := state.LastRow.QueryID.Int64
+		candidate.queryKey = querySampleQueryKey{
+			database: state.LastRow.DatabaseName.String,
+			queryID:  queryID,
+		}
+
+		if fingerprint.Supported() && state.LastRow.Query.Valid && strings.TrimSpace(state.LastRow.Query.String) != "" {
+			fp, err := fingerprint.Fingerprint(state.LastRow.Query.String)
+			if err == nil {
+				candidate.queryKey.fingerprint = fp
+			}
+		}
+
+		if (!state.LastRow.QueryID.Valid || queryID == 0) && candidate.queryKey.fingerprint == "" {
+			candidate.queryKey.sampleKey = key
+		}
+	}
+	return candidate
+}
+
+func querySampleDuration(state *SampleState) time.Duration {
+	if !state.LastRow.QueryStart.Valid {
+		return 0
+	}
+
+	end := state.LastRow.Now
+	if state.EndAt.Valid {
+		end = state.EndAt.Time
+	}
+	return end.Sub(state.LastRow.QueryStart.Time)
+}
+
+func (c *QuerySamples) emitSamplesWithLimits(samples []querySample) {
+	if c.maxSamplesPerQuery == 0 && c.maxSamplesPerCollect == 0 {
+		for _, sample := range samples {
+			c.emitSample(sample.state)
+		}
+		return
+	}
+
+	slices.SortFunc(samples, func(a, b querySample) int {
+		if diff := cmp.Compare(b.queryTime, a.queryTime); diff != 0 {
+			return diff
+		}
+		if diff := cmp.Compare(b.cpuTime, a.cpuTime); diff != 0 {
+			return diff
+		}
+		if diff := cmp.Compare(a.key.QueryStartNs, b.key.QueryStartNs); diff != 0 {
+			return diff
+		}
+		if diff := cmp.Compare(a.key.PID, b.key.PID); diff != 0 {
+			return diff
+		}
+		if diff := cmp.Compare(a.key.QueryID, b.key.QueryID); diff != 0 {
+			return diff
+		}
+		if diff := cmp.Compare(a.queryKey.database, b.queryKey.database); diff != 0 {
+			return diff
+		}
+		return cmp.Compare(a.queryKey.fingerprint, b.queryKey.fingerprint)
+	})
+
+	var emittedTotal int
+	var emittedPerQuery map[querySampleQueryKey]int
+	if c.maxSamplesPerQuery > 0 {
+		emittedPerQuery = make(map[querySampleQueryKey]int)
+	}
+
+	for _, sample := range samples {
+		if c.maxSamplesPerCollect > 0 && emittedTotal >= c.maxSamplesPerCollect {
+			break
+		}
+		if c.maxSamplesPerQuery > 0 {
+			if emittedPerQuery[sample.queryKey] >= c.maxSamplesPerQuery {
+				continue
+			}
+			emittedPerQuery[sample.queryKey]++
+		}
+		emittedTotal++
+		c.emitSample(sample.state)
+	}
 }
 
 func (c *QuerySamples) scanRow(rows *sql.Rows) (QuerySamplesInfo, error) {
@@ -483,11 +604,7 @@ func (t *WaitEventTracker) upsertWaitEvent(sample QuerySamplesInfo, now time.Tim
 	}
 }
 
-func (c *QuerySamples) emitAndDeleteSample(key SampleKey) {
-	state, ok := c.samples[key]
-	if !ok {
-		return
-	}
+func (c *QuerySamples) emitSample(state *SampleState) {
 	sampleLabels := c.buildQuerySampleLabelsWithEnd(state, state.EndAt)
 	ts := state.LastSeenAt.UnixNano()
 	if state.LastRow.QueryStart.Valid {
@@ -527,7 +644,6 @@ func (c *QuerySamples) emitAndDeleteSample(key SampleKey) {
 		)
 	}
 
-	delete(c.samples, key)
 }
 
 func (c *QuerySamples) buildQuerySampleLabelsWithEnd(state *SampleState, endAt sql.NullTime) string {

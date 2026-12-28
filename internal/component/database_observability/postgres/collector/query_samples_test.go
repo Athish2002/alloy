@@ -18,7 +18,9 @@ import (
 
 	"github.com/grafana/alloy/internal/component/common/loki"
 	"github.com/grafana/alloy/internal/component/database_observability"
+	pgfingerprint "github.com/grafana/alloy/internal/component/database_observability/postgres/fingerprint"
 	"github.com/grafana/alloy/internal/runtime/logging"
+	"github.com/grafana/alloy/internal/util"
 	"github.com/grafana/alloy/internal/util/syncbuffer"
 )
 
@@ -1752,6 +1754,188 @@ func TestQuerySamples_WaitEventBoundedByPriorScrape(t *testing.T) {
 	sampleCollector.Stop()
 	require.Eventually(t, func() bool { return sampleCollector.Stopped() }, 5*time.Second, 100*time.Millisecond)
 	require.Eventually(t, func() bool { return mock.ExpectationsWereMet() == nil }, 5*time.Second, 100*time.Millisecond)
+}
+
+func TestQuerySamples_MaxSamplesPerQueryAndPerCollect(t *testing.T) {
+	t.Run("per-query cap keeps longest samples and their wait events", func(t *testing.T) {
+		defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("github.com/hashicorp/golang-lru/v2/expirable.NewLRU[...].func1"))
+
+		handler := loki.NewCollectingHandler()
+		defer handler.Stop()
+		collector, err := NewQuerySamples(QuerySamplesArguments{
+			EntryHandler:       handler,
+			Logger:             util.TestAlloyLogger(t).Slog(),
+			MaxSamplesPerQuery: 2,
+		})
+		require.NoError(t, err)
+
+		startedAt := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+		for _, sample := range []struct {
+			pid     int
+			elapsed time.Duration
+			cpuTime time.Duration
+		}{
+			{pid: 101, elapsed: 100 * time.Millisecond, cpuTime: 10 * time.Millisecond},
+			{pid: 102, elapsed: 300 * time.Millisecond, cpuTime: 20 * time.Millisecond},
+			{pid: 103, elapsed: 300 * time.Millisecond, cpuTime: 80 * time.Millisecond},
+		} {
+			key, state := makeThrottledQuerySampleState(sample.pid, 42, "SELECT * FROM orders WHERE id = 1", startedAt, sample.elapsed, sample.cpuTime, true)
+			collector.samples[key] = state
+		}
+
+		collector.emitCompletedSamples(nil)
+
+		require.Empty(t, collector.samples)
+		require.Eventually(t, func() bool { return len(handler.Received()) == 4 }, 5*time.Second, 20*time.Millisecond)
+		entries := handler.Received()
+		require.Equal(t, model.LabelSet{"op": database_observability.OP_QUERY_SAMPLE}, entries[0].Labels)
+		require.Equal(t, `level="info" datname="shop" pid="103" leader_pid="" user="" app="" client="" backend_type="" state="active" xid="0" xmin="0" xact_time="" query_time="300ms" queryid="42" cpu_time="80ms"`, entries[0].Line)
+		require.Equal(t, model.LabelSet{"op": database_observability.OP_WAIT_EVENT}, entries[1].Labels)
+		require.Equal(t, `level="info" datname="shop" pid="103" leader_pid="" user="" backend_type="" state="waiting" xid="0" xmin="0" wait_time="1ms" wait_event_type="Lock" wait_event="relation" wait_event_name="Lock:relation" blocked_by_pids="[]" queryid="42"`, entries[1].Line)
+		require.Equal(t, model.LabelSet{"op": database_observability.OP_QUERY_SAMPLE}, entries[2].Labels)
+		require.Equal(t, `level="info" datname="shop" pid="102" leader_pid="" user="" app="" client="" backend_type="" state="active" xid="0" xmin="0" xact_time="" query_time="300ms" queryid="42" cpu_time="20ms"`, entries[2].Line)
+		require.Equal(t, model.LabelSet{"op": database_observability.OP_WAIT_EVENT}, entries[3].Labels)
+		require.Equal(t, `level="info" datname="shop" pid="102" leader_pid="" user="" backend_type="" state="waiting" xid="0" xmin="0" wait_time="1ms" wait_event_type="Lock" wait_event="relation" wait_event_name="Lock:relation" blocked_by_pids="[]" queryid="42"`, entries[3].Line)
+	})
+
+	t.Run("per-collection cap skips samples dropped by the per-query cap", func(t *testing.T) {
+		defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("github.com/hashicorp/golang-lru/v2/expirable.NewLRU[...].func1"))
+
+		handler := loki.NewCollectingHandler()
+		defer handler.Stop()
+		collector, err := NewQuerySamples(QuerySamplesArguments{
+			EntryHandler:         handler,
+			Logger:               util.TestAlloyLogger(t).Slog(),
+			MaxSamplesPerQuery:   1,
+			MaxSamplesPerCollect: 2,
+		})
+		require.NoError(t, err)
+
+		startedAt := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+		for _, sample := range []struct {
+			pid     int
+			queryID int64
+			query   string
+			elapsed time.Duration
+		}{
+			{pid: 201, queryID: 1, query: "SELECT * FROM orders", elapsed: 500 * time.Millisecond},
+			{pid: 202, queryID: 1, query: "SELECT * FROM orders", elapsed: 400 * time.Millisecond},
+			{pid: 203, queryID: 2, query: "SELECT * FROM users", elapsed: 350 * time.Millisecond},
+			{pid: 204, queryID: 3, query: "SELECT * FROM products", elapsed: 300 * time.Millisecond},
+		} {
+			key, state := makeThrottledQuerySampleState(sample.pid, sample.queryID, sample.query, startedAt, sample.elapsed, 0, true)
+			collector.samples[key] = state
+		}
+
+		collector.emitCompletedSamples(nil)
+
+		require.Empty(t, collector.samples)
+		require.Eventually(t, func() bool { return len(handler.Received()) == 4 }, 5*time.Second, 20*time.Millisecond)
+		entries := handler.Received()
+		require.Equal(t, model.LabelSet{"op": database_observability.OP_QUERY_SAMPLE}, entries[0].Labels)
+		require.Equal(t, `level="info" datname="shop" pid="201" leader_pid="" user="" app="" client="" backend_type="" state="active" xid="0" xmin="0" xact_time="" query_time="500ms" queryid="1"`, entries[0].Line)
+		require.Equal(t, model.LabelSet{"op": database_observability.OP_WAIT_EVENT}, entries[1].Labels)
+		require.Equal(t, `level="info" datname="shop" pid="201" leader_pid="" user="" backend_type="" state="waiting" xid="0" xmin="0" wait_time="1ms" wait_event_type="Lock" wait_event="relation" wait_event_name="Lock:relation" blocked_by_pids="[]" queryid="1"`, entries[1].Line)
+		require.Equal(t, model.LabelSet{"op": database_observability.OP_QUERY_SAMPLE}, entries[2].Labels)
+		require.Equal(t, `level="info" datname="shop" pid="203" leader_pid="" user="" app="" client="" backend_type="" state="active" xid="0" xmin="0" xact_time="" query_time="350ms" queryid="2"`, entries[2].Line)
+		require.Equal(t, model.LabelSet{"op": database_observability.OP_WAIT_EVENT}, entries[3].Labels)
+		require.Equal(t, `level="info" datname="shop" pid="203" leader_pid="" user="" backend_type="" state="waiting" xid="0" xmin="0" wait_time="1ms" wait_event_type="Lock" wait_event="relation" wait_event_name="Lock:relation" blocked_by_pids="[]" queryid="2"`, entries[3].Line)
+	})
+
+	t.Run("different fingerprints with the same query ID have independent caps", func(t *testing.T) {
+		if !pgfingerprint.Supported() {
+			t.Skip("SQL fingerprinting requires cgo")
+		}
+		defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("github.com/hashicorp/golang-lru/v2/expirable.NewLRU[...].func1"))
+
+		handler := loki.NewCollectingHandler()
+		defer handler.Stop()
+		collector, err := NewQuerySamples(QuerySamplesArguments{
+			EntryHandler:       handler,
+			Logger:             util.TestAlloyLogger(t).Slog(),
+			MaxSamplesPerQuery: 1,
+		})
+		require.NoError(t, err)
+
+		startedAt := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+		firstKey, firstState := makeThrottledQuerySampleState(301, 42, "SELECT * FROM public.orders", startedAt, 100*time.Millisecond, 0, false)
+		secondKey, secondState := makeThrottledQuerySampleState(302, 42, "SELECT * FROM orders", startedAt, 200*time.Millisecond, 0, false)
+		collector.samples[firstKey] = firstState
+		collector.samples[secondKey] = secondState
+
+		collector.emitCompletedSamples(nil)
+
+		require.Empty(t, collector.samples)
+		require.Eventually(t, func() bool { return len(handler.Received()) == 2 }, 5*time.Second, 20*time.Millisecond)
+		entries := handler.Received()
+		require.Equal(t, model.LabelSet{"op": database_observability.OP_QUERY_SAMPLE}, entries[0].Labels)
+		require.Equal(t, `level="info" datname="shop" pid="302" leader_pid="" user="" app="" client="" backend_type="" state="active" xid="0" xmin="0" xact_time="" query_time="200ms" queryid="42"`, entries[0].Line)
+		require.Equal(t, model.LabelSet{"op": database_observability.OP_QUERY_SAMPLE}, entries[1].Labels)
+		require.Equal(t, `level="info" datname="shop" pid="301" leader_pid="" user="" app="" client="" backend_type="" state="active" xid="0" xmin="0" xact_time="" query_time="100ms" queryid="42"`, entries[1].Line)
+	})
+
+	t.Run("zero limits leave all samples uncapped", func(t *testing.T) {
+		defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("github.com/hashicorp/golang-lru/v2/expirable.NewLRU[...].func1"))
+
+		handler := loki.NewCollectingHandler()
+		defer handler.Stop()
+		collector, err := NewQuerySamples(QuerySamplesArguments{
+			EntryHandler: handler,
+			Logger:       util.TestAlloyLogger(t).Slog(),
+		})
+		require.NoError(t, err)
+
+		startedAt := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+		samples := make([]querySample, 0, 3)
+		for pid := 401; pid <= 403; pid++ {
+			key, state := makeThrottledQuerySampleState(pid, 42, "SELECT * FROM orders", startedAt, time.Duration(pid-400)*time.Second, 0, false)
+			samples = append(samples, collector.newQuerySample(key, state))
+		}
+
+		collector.emitSamplesWithLimits(samples)
+
+		require.Eventually(t, func() bool { return len(handler.Received()) == 3 }, 5*time.Second, 20*time.Millisecond)
+		entries := handler.Received()
+		require.Len(t, entries, 3)
+		require.Equal(t, model.LabelSet{"op": database_observability.OP_QUERY_SAMPLE}, entries[0].Labels)
+		require.Equal(t, `level="info" datname="shop" pid="401" leader_pid="" user="" app="" client="" backend_type="" state="active" xid="0" xmin="0" xact_time="" query_time="1s" queryid="42"`, entries[0].Line)
+		require.Equal(t, model.LabelSet{"op": database_observability.OP_QUERY_SAMPLE}, entries[1].Labels)
+		require.Equal(t, `level="info" datname="shop" pid="402" leader_pid="" user="" app="" client="" backend_type="" state="active" xid="0" xmin="0" xact_time="" query_time="2s" queryid="42"`, entries[1].Line)
+		require.Equal(t, model.LabelSet{"op": database_observability.OP_QUERY_SAMPLE}, entries[2].Labels)
+		require.Equal(t, `level="info" datname="shop" pid="403" leader_pid="" user="" app="" client="" backend_type="" state="active" xid="0" xmin="0" xact_time="" query_time="3s" queryid="42"`, entries[2].Line)
+	})
+}
+
+func makeThrottledQuerySampleState(pid int, queryID int64, query string, startedAt time.Time, elapsed, cpuTime time.Duration, includeWait bool) (SampleKey, *SampleState) {
+	endAt := startedAt.Add(elapsed)
+	state := &SampleState{
+		LastRow: QuerySamplesInfo{
+			DatabaseName: sql.NullString{String: "shop", Valid: true},
+			PID:          pid,
+			QueryID:      sql.NullInt64{Int64: queryID, Valid: true},
+			Query:        sql.NullString{String: query, Valid: true},
+			QueryStart:   sql.NullTime{Time: startedAt, Valid: true},
+			Now:          endAt,
+			State:        sql.NullString{String: stateActive, Valid: true},
+		},
+		LastSeenAt: endAt,
+		EndAt:      sql.NullTime{Time: endAt, Valid: true},
+		tracker:    newWaitEventTracker(),
+	}
+	if cpuTime > 0 {
+		state.LastCpuTime = cpuTime.String()
+	}
+	if includeWait {
+		state.tracker.waitEvents = append(state.tracker.waitEvents, WaitEventOccurrence{
+			WaitEventType: "Lock",
+			WaitEvent:     "relation",
+			LastState:     "waiting",
+			LastTimestamp: endAt,
+			waitStartedAt: endAt.Add(-time.Millisecond),
+		})
+	}
+	key := newSampleKey(pid, queryID, state.LastRow.QueryStart)
+	return key, state
 }
 
 func TestClassifyPostgresWaitEventType(t *testing.T) {
