@@ -170,19 +170,10 @@ type SampleState struct {
 	EndAt sql.NullTime
 }
 
-type querySample struct {
-	key       SampleKey
-	state     *SampleState
-	queryKey  querySampleQueryKey
-	queryTime time.Duration
-	cpuTime   time.Duration
-}
-
 type querySampleQueryKey struct {
 	database    string
 	queryID     int64
 	fingerprint string
-	sampleKey   SampleKey
 }
 
 func (s *SampleState) updateCpuTime(sample QuerySamplesInfo) {
@@ -357,14 +348,14 @@ func (c *QuerySamples) fetchQuerySample(ctx context.Context) error {
 			if st, hadActive := c.samples[key]; hadActive {
 				st.setEndedAt(sample)
 				st.LastRow.State = sample.State
-				c.idleEmitted.Add(key, struct{}{}) // is actually emitted at the end of the loop
+				c.idleEmitted.Add(key, struct{}{}) // the sample is emitted or dropped after the loop
 			} else if _, already := c.idleEmitted.Get(key); !already {
 				// new idle sample not yet seen -> create a new sample state to track and emit it
 				newIdleState := &SampleState{LastRow: sample, tracker: newWaitEventTracker()}
 				newIdleState.setEndedAt(sample)
 				newIdleState.LastRow.State = sample.State
 				c.samples[key] = newIdleState
-				c.idleEmitted.Add(key, struct{}{}) // is actually emitted at the end of the loop
+				c.idleEmitted.Add(key, struct{}{}) // the sample is emitted or dropped after the loop
 			}
 			continue
 		}
@@ -380,49 +371,28 @@ func (c *QuerySamples) fetchQuerySample(ctx context.Context) error {
 		return err
 	}
 
-	completed := make([]querySample, 0)
-	for key, state := range c.samples {
-		if _, stillActive := activeKeys[key]; stillActive && !state.EndAt.Valid {
+	var completed []*SampleState
+	for key, st := range c.samples {
+		if _, stillActive := activeKeys[key]; stillActive && !st.EndAt.Valid {
 			continue
 		}
 
 		delete(c.samples, key)
-		completed = append(completed, c.newQuerySample(key, state))
+		completed = append(completed, st)
 	}
 	c.emitSamplesWithLimits(completed)
 	return nil
 }
 
-func (c *QuerySamples) newQuerySample(key SampleKey, state *SampleState) querySample {
-	candidate := querySample{key: key, state: state}
-	if c.maxSamplesPerQuery == 0 && c.maxSamplesPerCollect == 0 {
-		return candidate
-	}
-
-	candidate.queryTime = querySampleDuration(state)
-	if state.LastCpuTime != "" {
-		candidate.cpuTime, _ = time.ParseDuration(state.LastCpuTime)
-	}
-
-	if c.maxSamplesPerQuery > 0 {
-		queryID := state.LastRow.QueryID.Int64
-		candidate.queryKey = querySampleQueryKey{
-			database: state.LastRow.DatabaseName.String,
-			queryID:  queryID,
-		}
-
-		if fingerprint.Supported() && state.LastRow.Query.Valid && strings.TrimSpace(state.LastRow.Query.String) != "" {
-			fp, err := fingerprint.Fingerprint(state.LastRow.Query.String)
-			if err == nil {
-				candidate.queryKey.fingerprint = fp
-			}
-		}
-
-		if (!state.LastRow.QueryID.Valid || queryID == 0) && candidate.queryKey.fingerprint == "" {
-			candidate.queryKey.sampleKey = key
+func (s *SampleState) queryKey() querySampleQueryKey {
+	row := &s.LastRow
+	key := querySampleQueryKey{database: row.DatabaseName.String, queryID: row.QueryID.Int64}
+	if fingerprint.Supported() && row.Query.Valid && strings.TrimSpace(row.Query.String) != "" {
+		if fp, err := fingerprint.Fingerprint(row.Query.String); err == nil {
+			key.fingerprint = fp
 		}
 	}
-	return candidate
+	return key
 }
 
 func querySampleDuration(state *SampleState) time.Duration {
@@ -437,34 +407,30 @@ func querySampleDuration(state *SampleState) time.Duration {
 	return end.Sub(state.LastRow.QueryStart.Time)
 }
 
-func (c *QuerySamples) emitSamplesWithLimits(samples []querySample) {
+func (c *QuerySamples) emitSamplesWithLimits(samples []*SampleState) {
 	if c.maxSamplesPerQuery == 0 && c.maxSamplesPerCollect == 0 {
 		for _, sample := range samples {
-			c.emitSample(sample.state)
+			c.emitSample(sample)
 		}
 		return
 	}
 
-	slices.SortFunc(samples, func(a, b querySample) int {
-		if diff := cmp.Compare(b.queryTime, a.queryTime); diff != 0 {
+	slices.SortFunc(samples, func(a, b *SampleState) int {
+		if diff := cmp.Compare(querySampleDuration(b), querySampleDuration(a)); diff != 0 {
 			return diff
 		}
-		if diff := cmp.Compare(b.cpuTime, a.cpuTime); diff != 0 {
+		aCPUTime, _ := time.ParseDuration(a.LastCpuTime)
+		bCPUTime, _ := time.ParseDuration(b.LastCpuTime)
+		if diff := cmp.Compare(bCPUTime, aCPUTime); diff != 0 {
 			return diff
 		}
-		if diff := cmp.Compare(a.key.QueryStartNs, b.key.QueryStartNs); diff != 0 {
+		if diff := a.LastRow.QueryStart.Time.Compare(b.LastRow.QueryStart.Time); diff != 0 {
 			return diff
 		}
-		if diff := cmp.Compare(a.key.PID, b.key.PID); diff != 0 {
+		if diff := cmp.Compare(a.LastRow.PID, b.LastRow.PID); diff != 0 {
 			return diff
 		}
-		if diff := cmp.Compare(a.key.QueryID, b.key.QueryID); diff != 0 {
-			return diff
-		}
-		if diff := cmp.Compare(a.queryKey.database, b.queryKey.database); diff != 0 {
-			return diff
-		}
-		return cmp.Compare(a.queryKey.fingerprint, b.queryKey.fingerprint)
+		return cmp.Compare(a.LastRow.QueryID.Int64, b.LastRow.QueryID.Int64)
 	})
 
 	var emittedTotal int
@@ -478,13 +444,16 @@ func (c *QuerySamples) emitSamplesWithLimits(samples []querySample) {
 			break
 		}
 		if c.maxSamplesPerQuery > 0 {
-			if emittedPerQuery[sample.queryKey] >= c.maxSamplesPerQuery {
-				continue
+			key := sample.queryKey()
+			if key.queryID != 0 || key.fingerprint != "" {
+				if emittedPerQuery[key] >= c.maxSamplesPerQuery {
+					continue
+				}
+				emittedPerQuery[key]++
 			}
-			emittedPerQuery[sample.queryKey]++
 		}
 		emittedTotal++
-		c.emitSample(sample.state)
+		c.emitSample(sample)
 	}
 }
 
@@ -655,7 +624,6 @@ func (c *QuerySamples) buildQuerySampleLabelsWithEnd(state *SampleState, endAt s
 	if endAt.Valid {
 		end = endAt.Time
 	}
-
 	xactDuration := calculateDuration(state.LastRow.XactStart, end)
 	queryDuration := calculateDuration(state.LastRow.QueryStart, end)
 

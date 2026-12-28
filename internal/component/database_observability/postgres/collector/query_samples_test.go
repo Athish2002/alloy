@@ -1770,22 +1770,12 @@ func TestQuerySamples_MaxSamplesPerQueryAndPerCollect(t *testing.T) {
 		require.NoError(t, err)
 
 		startedAt := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-		for _, sample := range []struct {
-			pid     int
-			elapsed time.Duration
-			cpuTime time.Duration
-		}{
-			{pid: 101, elapsed: 100 * time.Millisecond, cpuTime: 10 * time.Millisecond},
-			{pid: 102, elapsed: 300 * time.Millisecond, cpuTime: 20 * time.Millisecond},
-			{pid: 103, elapsed: 300 * time.Millisecond, cpuTime: 80 * time.Millisecond},
-		} {
-			key, state := makeThrottledQuerySampleState(sample.pid, 42, "SELECT * FROM orders WHERE id = 1", startedAt, sample.elapsed, sample.cpuTime, true)
-			collector.samples[key] = state
-		}
+		collector.emitSamplesWithLimits([]*SampleState{
+			makeThrottledQuerySampleState(101, 42, "SELECT * FROM orders WHERE id = 1", startedAt, 100*time.Millisecond, 10*time.Millisecond, true),
+			makeThrottledQuerySampleState(102, 42, "SELECT * FROM orders WHERE id = 1", startedAt, 300*time.Millisecond, 20*time.Millisecond, true),
+			makeThrottledQuerySampleState(103, 42, "SELECT * FROM orders WHERE id = 1", startedAt, 300*time.Millisecond, 80*time.Millisecond, true),
+		})
 
-		collector.emitCompletedSamples(nil)
-
-		require.Empty(t, collector.samples)
 		require.Eventually(t, func() bool { return len(handler.Received()) == 4 }, 5*time.Second, 20*time.Millisecond)
 		entries := handler.Received()
 		require.Equal(t, model.LabelSet{"op": database_observability.OP_QUERY_SAMPLE}, entries[0].Labels)
@@ -1803,7 +1793,13 @@ func TestQuerySamples_MaxSamplesPerQueryAndPerCollect(t *testing.T) {
 
 		handler := loki.NewCollectingHandler()
 		defer handler.Stop()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+		mock.ExpectQuery("pg_stat_activity").WillReturnRows(sqlmock.NewRows([]string{"pid"}))
+
 		collector, err := NewQuerySamples(QuerySamplesArguments{
+			DB:                   db,
 			EntryHandler:         handler,
 			Logger:               util.TestAlloyLogger(t).Slog(),
 			MaxSamplesPerQuery:   1,
@@ -1812,24 +1808,19 @@ func TestQuerySamples_MaxSamplesPerQueryAndPerCollect(t *testing.T) {
 		require.NoError(t, err)
 
 		startedAt := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-		for _, sample := range []struct {
-			pid     int
-			queryID int64
-			query   string
-			elapsed time.Duration
-		}{
-			{pid: 201, queryID: 1, query: "SELECT * FROM orders", elapsed: 500 * time.Millisecond},
-			{pid: 202, queryID: 1, query: "SELECT * FROM orders", elapsed: 400 * time.Millisecond},
-			{pid: 203, queryID: 2, query: "SELECT * FROM users", elapsed: 350 * time.Millisecond},
-			{pid: 204, queryID: 3, query: "SELECT * FROM products", elapsed: 300 * time.Millisecond},
+		for _, state := range []*SampleState{
+			makeThrottledQuerySampleState(201, 1, "SELECT * FROM orders", startedAt, 500*time.Millisecond, 0, true),
+			makeThrottledQuerySampleState(202, 1, "SELECT * FROM orders", startedAt, 400*time.Millisecond, 0, true),
+			makeThrottledQuerySampleState(203, 2, "SELECT * FROM users", startedAt, 350*time.Millisecond, 0, true),
+			makeThrottledQuerySampleState(204, 3, "SELECT * FROM products", startedAt, 300*time.Millisecond, 0, true),
 		} {
-			key, state := makeThrottledQuerySampleState(sample.pid, sample.queryID, sample.query, startedAt, sample.elapsed, 0, true)
-			collector.samples[key] = state
+			row := &state.LastRow
+			collector.samples[newSampleKey(row.PID, row.QueryID.Int64, row.QueryStart)] = state
 		}
 
-		collector.emitCompletedSamples(nil)
-
+		require.NoError(t, collector.fetchQuerySample(t.Context()))
 		require.Empty(t, collector.samples)
+		require.NoError(t, mock.ExpectationsWereMet())
 		require.Eventually(t, func() bool { return len(handler.Received()) == 4 }, 5*time.Second, 20*time.Millisecond)
 		entries := handler.Received()
 		require.Equal(t, model.LabelSet{"op": database_observability.OP_QUERY_SAMPLE}, entries[0].Labels)
@@ -1858,14 +1849,11 @@ func TestQuerySamples_MaxSamplesPerQueryAndPerCollect(t *testing.T) {
 		require.NoError(t, err)
 
 		startedAt := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-		firstKey, firstState := makeThrottledQuerySampleState(301, 42, "SELECT * FROM public.orders", startedAt, 100*time.Millisecond, 0, false)
-		secondKey, secondState := makeThrottledQuerySampleState(302, 42, "SELECT * FROM orders", startedAt, 200*time.Millisecond, 0, false)
-		collector.samples[firstKey] = firstState
-		collector.samples[secondKey] = secondState
+		collector.emitSamplesWithLimits([]*SampleState{
+			makeThrottledQuerySampleState(301, 42, "SELECT * FROM public.orders", startedAt, 100*time.Millisecond, 0, false),
+			makeThrottledQuerySampleState(302, 42, "SELECT * FROM orders", startedAt, 200*time.Millisecond, 0, false),
+		})
 
-		collector.emitCompletedSamples(nil)
-
-		require.Empty(t, collector.samples)
 		require.Eventually(t, func() bool { return len(handler.Received()) == 2 }, 5*time.Second, 20*time.Millisecond)
 		entries := handler.Received()
 		require.Equal(t, model.LabelSet{"op": database_observability.OP_QUERY_SAMPLE}, entries[0].Labels)
@@ -1886,13 +1874,11 @@ func TestQuerySamples_MaxSamplesPerQueryAndPerCollect(t *testing.T) {
 		require.NoError(t, err)
 
 		startedAt := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-		samples := make([]querySample, 0, 3)
-		for pid := 401; pid <= 403; pid++ {
-			key, state := makeThrottledQuerySampleState(pid, 42, "SELECT * FROM orders", startedAt, time.Duration(pid-400)*time.Second, 0, false)
-			samples = append(samples, collector.newQuerySample(key, state))
-		}
-
-		collector.emitSamplesWithLimits(samples)
+		collector.emitSamplesWithLimits([]*SampleState{
+			makeThrottledQuerySampleState(401, 42, "SELECT * FROM orders", startedAt, 1*time.Second, 0, false),
+			makeThrottledQuerySampleState(402, 42, "SELECT * FROM orders", startedAt, 2*time.Second, 0, false),
+			makeThrottledQuerySampleState(403, 42, "SELECT * FROM orders", startedAt, 3*time.Second, 0, false),
+		})
 
 		require.Eventually(t, func() bool { return len(handler.Received()) == 3 }, 5*time.Second, 20*time.Millisecond)
 		entries := handler.Received()
@@ -1906,7 +1892,7 @@ func TestQuerySamples_MaxSamplesPerQueryAndPerCollect(t *testing.T) {
 	})
 }
 
-func makeThrottledQuerySampleState(pid int, queryID int64, query string, startedAt time.Time, elapsed, cpuTime time.Duration, includeWait bool) (SampleKey, *SampleState) {
+func makeThrottledQuerySampleState(pid int, queryID int64, query string, startedAt time.Time, elapsed, cpuTime time.Duration, includeWait bool) *SampleState {
 	endAt := startedAt.Add(elapsed)
 	state := &SampleState{
 		LastRow: QuerySamplesInfo{
@@ -1934,8 +1920,7 @@ func makeThrottledQuerySampleState(pid int, queryID int64, query string, started
 			waitStartedAt: endAt.Add(-time.Millisecond),
 		})
 	}
-	key := newSampleKey(pid, queryID, state.LastRow.QueryStart)
-	return key, state
+	return state
 }
 
 func TestClassifyPostgresWaitEventType(t *testing.T) {
